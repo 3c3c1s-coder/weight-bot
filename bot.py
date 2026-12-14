@@ -30,7 +30,6 @@ PASTEL_TEXT = "#5C4B51"  # 柔らかなチャコールブラウンの文字色
 
 intents = discord.Intents.default()
 intents.message_content = True
-intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -54,11 +53,58 @@ def start_keepalive_server():
   thread.start()
 
 
+def normalize_date_str(date_str: str, default_year: int | None = None) -> str:
+  """日付文字列を YYYY-MM-DD 形式に正規化する。"""
+  s = str(date_str).strip()
+  # すでに YYYY-MM-DD 形式ならそのまま返す
+  if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+    return s
+
+  # 旧形式 MM/DD への後方互換対応
+  m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", s)
+  if m:
+    month = int(m.group(1))
+    day = int(m.group(2))
+    year = default_year if default_year is not None else datetime.now().year
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+  return s
+
+
 def load_data():
-  if os.path.exists(DATA_FILE):
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-      return json.load(f)
-  return {}
+  if not os.path.exists(DATA_FILE):
+    return {}
+
+  with open(DATA_FILE, "r", encoding="utf-8") as f:
+    raw_data = json.load(f)
+
+  if not isinstance(raw_data, dict):
+    return {}
+
+  current_year = datetime.now().year
+  normalized = {}
+  changed = False
+
+  for user_id, entries in raw_data.items():
+    if not isinstance(entries, list):
+      continue
+    new_entries = []
+    for item in entries:
+      if not isinstance(item, dict) or "date" not in item or "weight" not in item:
+        continue
+      orig_date = str(item["date"])
+      norm_date = normalize_date_str(orig_date, default_year=current_year)
+      if norm_date != orig_date:
+        changed = True
+      new_item = dict(item)
+      new_item["date"] = norm_date
+      new_entries.append(new_item)
+    normalized[str(user_id)] = new_entries
+
+  if changed:
+    save_data(normalized)
+
+  return normalized
 
 
 def save_data(data):
@@ -140,7 +186,7 @@ def make_graph_image(data: dict, out_path: str = "weight_graph.png"):
       color=PASTEL_TEXT,
       pad=14,
   )
-  ax.set_xlabel("日付", fontsize=12, color=PASTEL_TEXT, labelpad=8)
+  ax.set_xlabel("日付（年-月-日）", fontsize=12, color=PASTEL_TEXT, labelpad=8)
   ax.set_ylabel("体重 (kg)", fontsize=12, color=PASTEL_TEXT, labelpad=8)
   ax.tick_params(axis="x", rotation=35, colors=PASTEL_TEXT)
   ax.tick_params(axis="y", colors=PASTEL_TEXT)
@@ -182,7 +228,7 @@ async def on_message(message: discord.Message):
     if weight is not None:
       data = load_data()
       uid = str(message.author.id)
-      today_str = datetime.now().strftime("%m/%d")
+      today_str = datetime.now().strftime("%Y-%m-%d")
       display_name = message.author.display_name
 
       data.setdefault(uid, [])
