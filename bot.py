@@ -1,283 +1,242 @@
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import os
 import re
+import io
+import datetime
 import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import discord
-from discord.ext import commands
-from matplotlib import font_manager, rcParams
+from discord.ext import commands, tasks
 import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
 
-TOKEN = os.environ["DISCORD_TOKEN"]
+TOKEN = os.environ.get("DISCORD_TOKEN")
 TARGET_CHANNEL_NAME = "体重記録"
-DATA_FILE = "weights.json"
-FONT_FILE = "cute_font.ttf"
+FONT_PATH = "cute_font.ttf"
+HISTORY_LIMIT = 500
+CHECK_EMOJI = "✅"
 
-# 可愛いパステルカラーパレット
-PASTEL_COLORS = [
-    "#FF8FAB",  # パステルピンク
-    "#6BCB77",  # パステルミント
-    "#A685E2",  # パステルラベンダー
-    "#6EC6FF",  # パステルスカイブルー
-    "#FFB36B",  # パステルピーチ
-    "#F48FB1",  # ローズピンク
-    "#4DD0E1",  # アクア
-]
-PASTEL_BG = "#FFF9FB"  # ほんのりピンクがかったクリーム背景
-PASTEL_GRID = "#F3DCE5"  # 優しいピンクグレーのグリッド
-PASTEL_TEXT = "#5C4B51"  # 柔らかなチャコールブラウンの文字色
+JST = datetime.timezone(datetime.timedelta(hours=9))
+# 5分おきにチェックし、「JST 5:00以降かつ当日未投稿」なら1回だけ投稿する
+LOOP_INTERVAL_MINUTES = 5
 
 intents = discord.Intents.default()
 intents.message_content = True
-
+intents.reactions = True
 bot = commands.Bot(command_prefix="!", intents=intents)
+
+# 当日すでに定期グラフを投稿した日付（YYYY-MM-DD）
+last_daily_graph_date = None
+# 起動時処理の多重実行防止
+startup_sync_done = False
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
 
-  def do_GET(self):
-    self.send_response(200)
-    self.send_header("Content-Type", "text/plain; charset=utf-8")
-    self.end_headers()
-    self.wfile.write(b"OK")
-
-  def log_message(self, format, *args):
-    return
+    def log_message(self, format, *args):
+        return
 
 
 def start_keepalive_server():
-  port = int(os.environ.get("PORT", "10000"))
-  server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
-  thread = threading.Thread(target=server.serve_forever, daemon=True)
-  thread.start()
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
 
-def normalize_date_str(date_str: str, default_year: int | None = None) -> str:
-  """日付文字列を YYYY-MM-DD 形式に正規化する。"""
-  s = str(date_str).strip()
-  # すでに YYYY-MM-DD 形式ならそのまま返す
-  if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-    return s
-
-  # 旧形式 MM/DD への後方互換対応
-  m = re.fullmatch(r"(\d{1,2})/(\d{1,2})", s)
-  if m:
-    month = int(m.group(1))
-    day = int(m.group(2))
-    year = default_year if default_year is not None else datetime.now().year
-    return f"{year:04d}-{month:02d}-{day:02d}"
-
-  return s
-
-
-def load_data():
-  if not os.path.exists(DATA_FILE):
-    return {}
-
-  with open(DATA_FILE, "r", encoding="utf-8") as f:
-    raw_data = json.load(f)
-
-  if not isinstance(raw_data, dict):
-    return {}
-
-  current_year = datetime.now().year
-  normalized = {}
-  changed = False
-
-  for user_id, entries in raw_data.items():
-    if not isinstance(entries, list):
-      continue
-    new_entries = []
-    for item in entries:
-      if not isinstance(item, dict) or "date" not in item or "weight" not in item:
-        continue
-      orig_date = str(item["date"])
-      norm_date = normalize_date_str(orig_date, default_year=current_year)
-      if norm_date != orig_date:
-        changed = True
-      new_item = dict(item)
-      new_item["date"] = norm_date
-      new_entries.append(new_item)
-    normalized[str(user_id)] = new_entries
-
-  if changed:
-    save_data(normalized)
-
-  return normalized
-
-
-def save_data(data):
-  with open(DATA_FILE, "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def extract_weight(text: str):
-  cleaned = text.strip()
-  match = re.fullmatch(r"(\d{2,3}(?:\.\d{1,2})?)\s*(?:kg|KG|キロ)?", cleaned)
-  if not match:
+def parse_weight(text: str):
+    """メッセージから体重の数値（30.0〜250.0）を抽出"""
+    m = re.search(r"(\d{2,3}(?:\.\d{1,2})?)", text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if 30.0 <= val <= 250.0:
+        return val
     return None
-  val = float(match.group(1))
-  if 20.0 <= val <= 250.0:
-    return val
-  return None
 
 
-def apply_cute_font():
-  base_dir = os.path.dirname(os.path.abspath(__file__))
-  font_path = os.path.join(base_dir, FONT_FILE)
-  if os.path.exists(font_path):
-    font_manager.fontManager.addfont(font_path)
-    prop = font_manager.FontProperties(fname=font_path)
-    rcParams["font.family"] = prop.get_name()
-  else:
-    for name in ["Meiryo", "MS Gothic", "Yu Gothic"]:
-      if any(
-          name.lower() in f.name.lower()
-          for f in font_manager.fontManager.ttflist
-      ):
-        rcParams["font.sans-serif"] = [name]
-        break
-  rcParams["axes.unicode_minus"] = False
+def message_has_check(message: discord.Message) -> bool:
+    """対象メッセージに ✅ が付いているか確認"""
+    return any(str(r.emoji) == CHECK_EMOJI for r in message.reactions)
 
 
-def make_graph_image(data: dict, out_path: str = "weight_graph.png"):
-  apply_cute_font()
+async def ensure_check(message: discord.Message):
+    """✅ がまだ付いていなければ付ける"""
+    if not message_has_check(message):
+        try:
+            await message.add_reaction(CHECK_EMOJI)
+        except Exception as e:
+            print(f"リアクション付与エラー: {e}")
 
-  fig, ax = plt.subplots(figsize=(10, 5), facecolor=PASTEL_BG)
-  ax.set_facecolor("#FFFFFF")
 
-  has_any = False
-  color_idx = 0
+async def collect_weights_from_history(channel: discord.TextChannel, mark_unchecked: bool = True):
+    """過去ログ（最大500件）から体重を集め、未チェック投稿には ✅ を付ける"""
+    records = []
+    # oldest_first=True で limit=500 だと最古から500件になるため、一旦最新500件を取ってから時系列順に並べる
+    recent_messages = [msg async for msg in channel.history(limit=HISTORY_LIMIT)]
+    recent_messages.reverse()
 
-  for user_id, entries in data.items():
-    if not entries:
-      continue
-    sorted_entries = sorted(entries, key=lambda x: x["date"])
-    x_labels = [e["date"] for e in sorted_entries]
-    y_vals = [e["weight"] for e in sorted_entries]
-    label_name = sorted_entries[-1].get("name", f"User_{user_id}")
+    for msg in recent_messages:
+        if msg.author.bot:
+            continue
+        w = parse_weight(msg.content)
+        if w is not None:
+            if mark_unchecked:
+                await ensure_check(msg)
+            dt_jst = msg.created_at.astimezone(JST)
+            records.append((dt_jst, w))
+    return records
 
-    line_color = PASTEL_COLORS[color_idx % len(PASTEL_COLORS)]
-    color_idx += 1
 
+def create_weight_graph(records):
+    """体重推移グラフ画像を生成"""
+    if not records:
+        return None
+
+    dates = [r[0].strftime("%m/%d") for r in records]
+    weights = [r[1] for r in records]
+
+    font_prop = fm.FontProperties(fname=FONT_PATH) if os.path.exists(FONT_PATH) else None
+
+    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
+    fig.patch.set_facecolor("#FFF9FB")
+    ax.set_facecolor("#FFFFFF")
+
+    x = range(len(weights))
     ax.plot(
-        x_labels,
-        y_vals,
+        x,
+        weights,
+        color="#FF8FAB",
+        linewidth=2.8,
         marker="o",
-        markersize=8,
-        markerfacecolor=line_color,
-        markeredgecolor="#FFFFFF",
-        markeredgewidth=2,
-        linewidth=3,
-        color=line_color,
-        label=label_name,
+        markersize=7,
+        markerfacecolor="#FFB3C6",
+        markeredgecolor="#FB6F92",
+        markeredgewidth=1.5,
     )
-    has_any = True
 
-  if not has_any:
+    for i, w in enumerate(weights):
+        ax.annotate(
+            f"{w:.1f}",
+            (i, w),
+            textcoords="offset points",
+            xytext=(0, 8),
+            ha="center",
+            fontsize=9,
+            color="#594A4E",
+            fontproperties=font_prop,
+        )
+
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(dates, rotation=30, ha="right", fontsize=9, color="#594A4E", fontproperties=font_prop)
+    ax.tick_params(axis="y", colors="#594A4E")
+
+    y_min, y_max = min(weights), max(weights)
+    margin = max((y_max - y_min) * 0.25, 0.8)
+    ax.set_ylim(y_min - margin, y_max + margin)
+
+    ax.grid(True, linestyle="--", alpha=0.5, color="#FFC2D1")
+    for spine in ax.spines.values():
+        spine.set_edgecolor("#FFC2D1")
+
+    title_text = f"体重の推移（最新: {weights[-1]:.1f} kg）"
+    ax.set_title(title_text, fontsize=14, color="#FB6F92", pad=12, fontproperties=font_prop)
+
+    plt.tight_layout()
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png")
     plt.close(fig)
-    return False
+    buf.seek(0)
+    return buf
 
-  ax.set_title(
-      "みんなの体重推移グラフ",
-      fontsize=16,
-      fontweight="bold",
-      color=PASTEL_TEXT,
-      pad=14,
-  )
-  ax.set_xlabel("日付（年-月-日）", fontsize=12, color=PASTEL_TEXT, labelpad=8)
-  ax.set_ylabel("体重 (kg)", fontsize=12, color=PASTEL_TEXT, labelpad=8)
-  ax.tick_params(axis="x", rotation=35, colors=PASTEL_TEXT)
-  ax.tick_params(axis="y", colors=PASTEL_TEXT)
 
-  for spine_name in ["top", "right"]:
-    ax.spines[spine_name].set_visible(False)
-  for spine_name in ["bottom", "left"]:
-    ax.spines[spine_name].set_color("#E6C7D2")
-    ax.spines[spine_name].set_linewidth(1.5)
-
-  ax.grid(True, linestyle="--", linewidth=1, color=PASTEL_GRID, alpha=0.9)
-
-  legend = ax.legend(
-      facecolor="#FFF9FB",
-      edgecolor="#F3DCE5",
-      framealpha=0.95,
-  )
-  for text in legend.get_texts():
-    text.set_color(PASTEL_TEXT)
-
-  plt.tight_layout()
-  plt.savefig(out_path, dpi=150, facecolor=fig.get_facecolor())
-  plt.close(fig)
-  return True
+async def post_graph_to_channel(channel: discord.TextChannel, mark_unchecked: bool = True):
+    records = await collect_weights_from_history(channel, mark_unchecked=mark_unchecked)
+    if not records:
+        return False
+    buf = create_weight_graph(records)
+    if not buf:
+        return False
+    file = discord.File(buf, filename="weight_graph.png")
+    await channel.send(file=file)
+    return True
 
 
 @bot.event
 async def on_ready():
-  print(f"ログイン完了！: {bot.user}")
+    global startup_sync_done
+    print(f"ログイン完了！: {bot.user}")
+
+    if not startup_sync_done:
+        startup_sync_done = True
+        for guild in bot.guilds:
+            channel = discord.utils.get(guild.text_channels, name=TARGET_CHANNEL_NAME)
+            if channel:
+                # 起動時に過去500件を読み、✓がない体重投稿に✓を付ける
+                await collect_weights_from_history(channel, mark_unchecked=True)
+
+    if not daily_graph_check.is_running():
+        daily_graph_check.start()
+
+
+@tasks.loop(minutes=LOOP_INTERVAL_MINUTES)
+async def daily_graph_check():
+    global last_daily_graph_date
+    now_jst = datetime.datetime.now(JST)
+
+    # 毎日 朝5:00（JST）以降のみ対象
+    if now_jst.hour < 5:
+        return
+
+    today = now_jst.date()
+    if last_daily_graph_date == today:
+        return
+
+    posted_any = False
+    for guild in bot.guilds:
+        channel = discord.utils.get(guild.text_channels, name=TARGET_CHANNEL_NAME)
+        if channel:
+            ok = await post_graph_to_channel(channel, mark_unchecked=True)
+            if ok:
+                posted_any = True
+
+    if posted_any:
+        last_daily_graph_date = today
+
+
+@daily_graph_check.before_loop
+async def before_daily_graph_check():
+    await bot.wait_until_ready()
 
 
 @bot.event
 async def on_message(message: discord.Message):
-  if message.author.bot:
-    return
+    if message.author.bot:
+        return
 
-  if getattr(message.channel, "name", None) == TARGET_CHANNEL_NAME:
-    weight = extract_weight(message.content)
-    if weight is not None:
-      data = load_data()
-      uid = str(message.author.id)
-      today_str = datetime.now().strftime("%Y-%m-%d")
-      display_name = message.author.display_name
+    if message.channel.name == TARGET_CHANNEL_NAME:
+        w = parse_weight(message.content)
+        if w is not None:
+            # 記録メッセージは出さず、✓ だけ付ける
+            await ensure_check(message)
 
-      data.setdefault(uid, [])
-      updated = False
-      for item in data[uid]:
-        if item["date"] == today_str:
-          item["weight"] = weight
-          item["name"] = display_name
-          updated = True
-          break
-
-      if not updated:
-        data[uid].append({
-            "date": today_str,
-            "weight": weight,
-            "name": display_name,
-        })
-
-      save_data(data)
-      action_word = "更新" if updated else "記録"
-      await message.add_reaction("✅")
-      await message.reply(
-          f"**{display_name}** さんの体重を **{weight:.1f}kg**"
-          f" で{action_word}したよ〜！"
-      )
-      return
-
-  await bot.process_commands(message)
+    await bot.process_commands(message)
 
 
 @bot.command(name="graph")
-async def graph_cmd(ctx: commands.Context):
-  data = load_data()
-  if not data:
-    await ctx.send(
-        "まだ体重データが1件もないよ！`#体重記録` に `65.2` みたいに数字を入れてみてね✨"
-    )
-    return
-
-  img_path = "weight_graph.png"
-  ok = make_graph_image(data, img_path)
-  if not ok:
-    await ctx.send("グラフにできるデータがまだないみたい！")
-    return
-
-  await ctx.send(
-      "みんな最新の体重推移グラフだよ〜！📊🔥", file=discord.File(img_path)
-  )
+async def graph_command(ctx: commands.Context):
+    channel = discord.utils.get(ctx.guild.text_channels, name=TARGET_CHANNEL_NAME) or ctx.channel
+    ok = await post_graph_to_channel(channel, mark_unchecked=True)
+    if not ok:
+        await ctx.send("まだ体重の記録が見つからないみたい！")
 
 
-start_keepalive_server()
-bot.run(TOKEN)
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("環境変数 DISCORD_TOKEN が設定されていません。")
+    start_keepalive_server()
+    bot.run(TOKEN)
