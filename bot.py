@@ -10,13 +10,13 @@ import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 
 TOKEN = os.environ.get("DISCORD_TOKEN")
-TARGET_CHANNEL_NAME = "体重記録"
+WEIGHT_CHANNEL_NAME = "体重記録"
+GRAPH_CHANNEL_NAME = "グラフ"
 FONT_PATH = "cute_font.ttf"
 HISTORY_LIMIT = 500
 CHECK_EMOJI = "✅"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
-# 5分おきにチェックし、「JST 5:00以降かつ当日未投稿」なら1回だけ投稿する
 LOOP_INTERVAL_MINUTES = 5
 
 intents = discord.Intents.default()
@@ -24,9 +24,7 @@ intents.message_content = True
 intents.reactions = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# 当日すでに定期グラフを投稿した日付（YYYY-MM-DD）
 last_daily_graph_date = None
-# 起動時処理の多重実行防止
 startup_sync_done = False
 
 
@@ -49,7 +47,6 @@ def start_keepalive_server():
 
 
 def parse_weight(text: str):
-    """メッセージから体重の数値（30.0〜250.0）を抽出"""
     m = re.search(r"(\d{2,3}(?:\.\d{1,2})?)", text)
     if not m:
         return None
@@ -60,12 +57,10 @@ def parse_weight(text: str):
 
 
 def message_has_check(message: discord.Message) -> bool:
-    """対象メッセージに ✅ が付いているか確認"""
     return any(str(r.emoji) == CHECK_EMOJI for r in message.reactions)
 
 
 async def ensure_check(message: discord.Message):
-    """✅ がまだ付いていなければ付ける"""
     if not message_has_check(message):
         try:
             await message.add_reaction(CHECK_EMOJI)
@@ -74,9 +69,7 @@ async def ensure_check(message: discord.Message):
 
 
 async def collect_weights_from_history(channel: discord.TextChannel, mark_unchecked: bool = True):
-    """過去ログ（最大500件）から体重を集め、未チェック投稿には ✅ を付ける"""
     records = []
-    # oldest_first=True で limit=500 だと最古から500件になるため、一旦最新500件を取ってから時系列順に並べる
     recent_messages = [msg async for msg in channel.history(limit=HISTORY_LIMIT)]
     recent_messages.reverse()
 
@@ -93,7 +86,6 @@ async def collect_weights_from_history(channel: discord.TextChannel, mark_unchec
 
 
 def create_weight_graph(records):
-    """体重推移グラフ画像を生成"""
     if not records:
         return None
 
@@ -154,15 +146,22 @@ def create_weight_graph(records):
     return buf
 
 
-async def post_graph_to_channel(channel: discord.TextChannel, mark_unchecked: bool = True):
-    records = await collect_weights_from_history(channel, mark_unchecked=mark_unchecked)
+async def post_graph_for_guild(guild: discord.Guild, mark_unchecked: bool = True):
+    weight_ch = discord.utils.get(guild.text_channels, name=WEIGHT_CHANNEL_NAME)
+    graph_ch = discord.utils.get(guild.text_channels, name=GRAPH_CHANNEL_NAME) or weight_ch
+    if not weight_ch or not graph_ch:
+        return False
+
+    records = await collect_weights_from_history(weight_ch, mark_unchecked=mark_unchecked)
     if not records:
         return False
+
     buf = create_weight_graph(records)
     if not buf:
         return False
+
     file = discord.File(buf, filename="weight_graph.png")
-    await channel.send(file=file)
+    await graph_ch.send(file=file)
     return True
 
 
@@ -174,10 +173,9 @@ async def on_ready():
     if not startup_sync_done:
         startup_sync_done = True
         for guild in bot.guilds:
-            channel = discord.utils.get(guild.text_channels, name=TARGET_CHANNEL_NAME)
-            if channel:
-                # 起動時に過去500件を読み、✓がない体重投稿に✓を付ける
-                await collect_weights_from_history(channel, mark_unchecked=True)
+            weight_ch = discord.utils.get(guild.text_channels, name=WEIGHT_CHANNEL_NAME)
+            if weight_ch:
+                await collect_weights_from_history(weight_ch, mark_unchecked=True)
 
     if not daily_graph_check.is_running():
         daily_graph_check.start()
@@ -188,7 +186,6 @@ async def daily_graph_check():
     global last_daily_graph_date
     now_jst = datetime.datetime.now(JST)
 
-    # 毎日 朝5:00（JST）以降のみ対象
     if now_jst.hour < 5:
         return
 
@@ -198,11 +195,9 @@ async def daily_graph_check():
 
     posted_any = False
     for guild in bot.guilds:
-        channel = discord.utils.get(guild.text_channels, name=TARGET_CHANNEL_NAME)
-        if channel:
-            ok = await post_graph_to_channel(channel, mark_unchecked=True)
-            if ok:
-                posted_any = True
+        ok = await post_graph_for_guild(guild, mark_unchecked=True)
+        if ok:
+            posted_any = True
 
     if posted_any:
         last_daily_graph_date = today
@@ -218,10 +213,9 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    if message.channel.name == TARGET_CHANNEL_NAME:
+    if message.guild and message.channel.name == WEIGHT_CHANNEL_NAME:
         w = parse_weight(message.content)
         if w is not None:
-            # 記録メッセージは出さず、✓ だけ付ける
             await ensure_check(message)
 
     await bot.process_commands(message)
@@ -229,8 +223,9 @@ async def on_message(message: discord.Message):
 
 @bot.command(name="graph")
 async def graph_command(ctx: commands.Context):
-    channel = discord.utils.get(ctx.guild.text_channels, name=TARGET_CHANNEL_NAME) or ctx.channel
-    ok = await post_graph_to_channel(channel, mark_unchecked=True)
+    if not ctx.guild:
+        return
+    ok = await post_graph_for_guild(ctx.guild, mark_unchecked=True)
     if not ok:
         await ctx.send("まだ体重の記録が見つからないみたい！")
 
