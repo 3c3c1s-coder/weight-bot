@@ -19,6 +19,18 @@ CHECK_EMOJI = "✅"
 JST = datetime.timezone(datetime.timedelta(hours=9))
 LOOP_INTERVAL_MINUTES = 5
 
+# ユーザーごとに割り当てる色パレット（人数が増えても自動で順番に割り当て）
+COLOR_PALETTE = [
+    "#FF8FAB",  # ピンク
+    "#5FA8D3",  # スカイブルー
+    "#70C1B3",  # ミントグリーン
+    "#F4A261",  # アプリコット
+    "#9B72CF",  # ラベンダー
+    "#E76F51",  # コーラル
+    "#4EA8DE",  # ブルー
+    "#90BE6D",  # ライム
+]
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.reactions = True
@@ -68,7 +80,15 @@ async def ensure_check(message: discord.Message):
             print(f"リアクション付与エラー: {e}")
 
 
+def get_author_label(message: discord.Message) -> str:
+    # サーバー上の表示名（ニックネームがあればそれ、なければグローバル表示名/ユーザー名）
+    if hasattr(message.author, "display_name") and message.author.display_name:
+        return message.author.display_name
+    return message.author.name
+
+
 async def collect_weights_from_history(channel: discord.TextChannel, mark_unchecked: bool = True):
+    """過去ログ（最大500件）から (日時JST, 体重, 表示名) を集める"""
     records = []
     recent_messages = [msg async for msg in channel.history(limit=HISTORY_LIMIT)]
     recent_messages.reverse()
@@ -81,53 +101,84 @@ async def collect_weights_from_history(channel: discord.TextChannel, mark_unchec
             if mark_unchecked:
                 await ensure_check(msg)
             dt_jst = msg.created_at.astimezone(JST)
-            records.append((dt_jst, w))
+            author_name = get_author_label(msg)
+            records.append((dt_jst, w, author_name))
     return records
 
 
 def create_weight_graph(records):
+    """名前ごとに色分けし、誰がどの色か凡例に表示した体重推移グラフを生成"""
     if not records:
         return None
 
-    dates = [r[0].strftime("%m/%d") for r in records]
-    weights = [r[1] for r in records]
-
     font_prop = fm.FontProperties(fname=FONT_PATH) if os.path.exists(FONT_PATH) else None
 
-    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
+    # 登場順でユーザー名を抽出（同じ名前なら同じ色）
+    ordered_users = []
+    for _, _, name in records:
+        if name not in ordered_users:
+            ordered_users.append(name)
+
+    user_colors = {
+        name: COLOR_PALETTE[idx % len(COLOR_PALETTE)]
+        for idx, name in enumerate(ordered_users)
+    }
+
+    # 全記録の日付軸を時系列順に揃える
+    all_dates_dt = sorted(list({r[0].replace(hour=0, minute=0, second=0, microsecond=0) for r in records}))
+    date_labels = [d.strftime("%m/%d") for d in all_dates_dt]
+    date_to_x = {d: idx for idx, d in enumerate(all_dates_dt)}
+
+    fig, ax = plt.subplots(figsize=(9, 5), dpi=150)
     fig.patch.set_facecolor("#FFF9FB")
     ax.set_facecolor("#FFFFFF")
 
-    x = range(len(weights))
-    ax.plot(
-        x,
-        weights,
-        color="#FF8FAB",
-        linewidth=2.8,
-        marker="o",
-        markersize=7,
-        markerfacecolor="#FFB3C6",
-        markeredgecolor="#FB6F92",
-        markeredgewidth=1.5,
-    )
+    all_weights = []
 
-    for i, w in enumerate(weights):
-        ax.annotate(
-            f"{w:.1f}",
-            (i, w),
-            textcoords="offset points",
-            xytext=(0, 8),
-            ha="center",
-            fontsize=9,
-            color="#594A4E",
-            fontproperties=font_prop,
+    for name in ordered_users:
+        user_recs = [(r[0], r[1]) for r in records if r[2] == name]
+        xs = [date_to_x[dt.replace(hour=0, minute=0, second=0, microsecond=0)] for dt, _ in user_recs]
+        ys = [w for _, w in user_recs]
+        all_weights.extend(ys)
+        color = user_colors[name]
+
+        ax.plot(
+            xs,
+            ys,
+            label=f"{name}（最新: {ys[-1]:.1f}kg）",
+            color=color,
+            linewidth=2.5,
+            marker="o",
+            markersize=7,
+            markerfacecolor=color,
+            markeredgecolor="#FFFFFF",
+            markeredgewidth=1.2,
         )
 
-    ax.set_xticks(list(x))
-    ax.set_xticklabels(dates, rotation=30, ha="right", fontsize=9, color="#594A4E", fontproperties=font_prop)
+        for x_val, y_val in zip(xs, ys):
+            ax.annotate(
+                f"{y_val:.1f}",
+                (x_val, y_val),
+                textcoords="offset points",
+                xytext=(0, 8),
+                ha="center",
+                fontsize=8.5,
+                color="#594A4E",
+                fontproperties=font_prop,
+            )
+
+    ax.set_xticks(range(len(date_labels)))
+    ax.set_xticklabels(
+        date_labels,
+        rotation=30,
+        ha="right",
+        fontsize=9,
+        color="#594A4E",
+        fontproperties=font_prop,
+    )
     ax.tick_params(axis="y", colors="#594A4E")
 
-    y_min, y_max = min(weights), max(weights)
+    y_min, y_max = min(all_weights), max(all_weights)
     margin = max((y_max - y_min) * 0.25, 0.8)
     ax.set_ylim(y_min - margin, y_max + margin)
 
@@ -135,8 +186,24 @@ def create_weight_graph(records):
     for spine in ax.spines.values():
         spine.set_edgecolor("#FFC2D1")
 
-    title_text = f"体重の推移（最新: {weights[-1]:.1f} kg）"
-    ax.set_title(title_text, fontsize=14, color="#FB6F92", pad=12, fontproperties=font_prop)
+    ax.set_title(
+        "みんなの体重推移",
+        fontsize=14,
+        color="#FB6F92",
+        pad=14,
+        fontproperties=font_prop,
+    )
+
+    # 誰がどの色かわかる凡例を表示
+    leg = ax.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="#FFF9FB",
+        edgecolor="#FFC2D1",
+        prop=font_prop,
+    )
+    for text in leg.get_texts():
+        text.set_color("#594A4E")
 
     plt.tight_layout()
     buf = io.BytesIO()
