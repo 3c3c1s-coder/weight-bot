@@ -18,7 +18,7 @@ HISTORY_LIMIT = 500
 CHECK_EMOJI = "✅"
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
-LOOP_INTERVAL_MINUTES = 5
+LOOP_INTERVAL_MINUTES = 1
 
 COLOR_PALETTE = [
     "#FF8FAB",  # ピンク
@@ -34,7 +34,7 @@ COLOR_PALETTE = [
 intents = discord.Intents.default()
 intents.message_content = True
 intents.reactions = True
-intents.members = True  # 脱退ログ検知に必要（Developer Portal側でもONにする）
+intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 last_daily_graph_date = None
@@ -250,6 +250,18 @@ def create_weight_graph(records):
     return buf
 
 
+async def already_posted_today(channel: discord.TextChannel, today_jst: datetime.date) -> bool:
+    """再起動後でも、今日すでにBotがグラフ画像を投稿済みなら True を返す"""
+    async for msg in channel.history(limit=20):
+        if bot.user and msg.author.id != bot.user.id:
+            continue
+        if msg.created_at.astimezone(JST).date() != today_jst:
+            break
+        if msg.attachments:
+            return True
+    return False
+
+
 async def post_graph_for_guild(guild: discord.Guild, mark_unchecked: bool = True):
     weight_ch = discord.utils.get(guild.text_channels, name=WEIGHT_CHANNEL_NAME)
     graph_ch = discord.utils.get(guild.text_channels, name=GRAPH_CHANNEL_NAME) or weight_ch
@@ -274,6 +286,7 @@ async def on_ready():
     global startup_sync_done
     print(f"ログイン完了！: {bot.user}")
 
+    # 再起動時はグラフ投稿せず、未チェックの体重投稿への ✅ 同期のみ行う
     if not startup_sync_done:
         startup_sync_done = True
         for guild in bot.guilds:
@@ -290,7 +303,8 @@ async def daily_graph_check():
     global last_daily_graph_date
     now_jst = datetime.datetime.now(JST)
 
-    if now_jst.hour < 5:
+    # 毎朝 5:00〜5:09 の時間帯のみ自動投稿対象
+    if not (now_jst.hour == 5 and now_jst.minute < 10):
         return
 
     today = now_jst.date()
@@ -299,6 +313,11 @@ async def daily_graph_check():
 
     posted_any = False
     for guild in bot.guilds:
+        graph_ch = discord.utils.get(guild.text_channels, name=GRAPH_CHANNEL_NAME)
+        if graph_ch and await already_posted_today(graph_ch, today):
+            posted_any = True
+            continue
+
         ok = await post_graph_for_guild(guild, mark_unchecked=True)
         if ok:
             posted_any = True
