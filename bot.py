@@ -12,6 +12,7 @@ import matplotlib.font_manager as fm
 TOKEN = os.environ.get("DISCORD_TOKEN")
 WEIGHT_CHANNEL_NAME = "体重記録"
 GRAPH_CHANNEL_NAME = "グラフ"
+LEAVE_CHANNEL_NAME = "脱退ログ"
 FONT_PATH = "cute_font.ttf"
 HISTORY_LIMIT = 500
 CHECK_EMOJI = "✅"
@@ -33,6 +34,7 @@ COLOR_PALETTE = [
 intents = discord.Intents.default()
 intents.message_content = True
 intents.reactions = True
+intents.members = True  # 脱退ログ検知に必要（Developer Portal側でもONにする）
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 last_daily_graph_date = None
@@ -59,7 +61,6 @@ def start_keepalive_server():
 
 def parse_delta(text: str):
     """前日比の入力（例: -0.1, +0.2, 0, -1.5, －0.3）を float で返す"""
-    # 全角の記号・数字を半角に寄せる
     normalized = text.translate(
         str.maketrans("＋－−ー０１２３４５６７８９．", "+---0123456789.")
     )
@@ -67,7 +68,6 @@ def parse_delta(text: str):
     if not m:
         return None
     val = float(m.group(1))
-    # 誤爆防止のため、現実的な前日比の範囲（-20.0〜+20.0kg）のみ拾う
     if -20.0 <= val <= 20.0:
         return val
     return None
@@ -138,7 +138,6 @@ def create_weight_graph(records):
         for idx, uid in enumerate(ordered_users)
     }
 
-    # ユーザー×日付ごとに最新（最後の投稿）の前日比を採用
     per_user_day = {}
     all_days = set()
     for dt_jst, delta, uid, _ in records:
@@ -154,7 +153,6 @@ def create_weight_graph(records):
     fig.patch.set_facecolor("#FFF9FB")
     ax.set_facecolor("#FFFFFF")
 
-    # 基準線 0.0
     ax.axhline(0.0, color="#8D99AE", linestyle="--", linewidth=1.4, alpha=0.85, zorder=1)
 
     all_totals = [0.0]
@@ -325,6 +323,36 @@ async def on_message(message: discord.Message):
             await ensure_check(message)
 
     await bot.process_commands(message)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    """メンバー脱退時に #脱退ログ へ通知（監査ログでキック/BANも判別）"""
+    guild = member.guild
+    ch = discord.utils.get(guild.text_channels, name=LEAVE_CHANNEL_NAME)
+    if not ch:
+        return
+
+    now_jst = datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M")
+    reason_text = "自主脱退（または不明）"
+
+    try:
+        async for entry in guild.audit_logs(limit=5):
+            if entry.target and entry.target.id == member.id:
+                if entry.action == discord.AuditLogAction.kick:
+                    actor = entry.user.display_name if entry.user else "不明"
+                    reason_text = f"キック（実行者: {actor}）"
+                    break
+                if entry.action == discord.AuditLogAction.ban:
+                    actor = entry.user.display_name if entry.user else "不明"
+                    reason_text = f"BAN（実行者: {actor}）"
+                    break
+    except discord.Forbidden:
+        reason_text = "判別不可（監査ログ権限なし）"
+
+    await ch.send(
+        f"👋 **{member.display_name}**（`{member.name}` / ID: `{member.id}`）が抜けたよ — {reason_text}（{now_jst} JST）"
+    )
 
 
 @bot.command(name="graph")
