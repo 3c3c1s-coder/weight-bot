@@ -57,12 +57,18 @@ def start_keepalive_server():
     thread.start()
 
 
-def parse_weight(text: str):
-    m = re.search(r"(\d{2,3}(?:\.\d{1,2})?)", text)
+def parse_delta(text: str):
+    """前日比の入力（例: -0.1, +0.2, 0, -1.5, －0.3）を float で返す"""
+    # 全角の記号・数字を半角に寄せる
+    normalized = text.translate(
+        str.maketrans("＋－−ー０１２３４５６７８９．", "+---0123456789.")
+    )
+    m = re.search(r"([+-]?\d+(?:\.\d{1,2})?)", normalized)
     if not m:
         return None
     val = float(m.group(1))
-    if 30.0 <= val <= 250.0:
+    # 誤爆防止のため、現実的な前日比の範囲（-20.0〜+20.0kg）のみ拾う
+    if -20.0 <= val <= 20.0:
         return val
     return None
 
@@ -88,8 +94,8 @@ def get_author_info(message: discord.Message):
     return user_id, label
 
 
-async def collect_weights_from_history(channel: discord.TextChannel, mark_unchecked: bool = True):
-    """過去ログ（最大500件）から (日時JST, 体重, user_id, 表示名) を集める"""
+async def collect_deltas_from_history(channel: discord.TextChannel, mark_unchecked: bool = True):
+    """過去ログ（最大500件）から (日時JST, 前日比, user_id, 表示名) を集める"""
     records = []
     recent_messages = [msg async for msg in channel.history(limit=HISTORY_LIMIT)]
     recent_messages.reverse()
@@ -97,13 +103,13 @@ async def collect_weights_from_history(channel: discord.TextChannel, mark_unchec
     for msg in recent_messages:
         if msg.author.bot:
             continue
-        w = parse_weight(msg.content)
-        if w is not None:
+        delta = parse_delta(msg.content)
+        if delta is not None:
             if mark_unchecked:
                 await ensure_check(msg)
             dt_jst = msg.created_at.astimezone(JST)
             user_id, label = get_author_info(msg)
-            records.append((dt_jst, w, user_id, label))
+            records.append((dt_jst, delta, user_id, label))
     return records
 
 
@@ -114,7 +120,7 @@ def format_signed(val: float) -> str:
 
 
 def create_weight_graph(records):
-    """全員0スタート・前日比の累積プラスマイナスで色分け＆凡例付きグラフを生成"""
+    """全員0スタート・入力された前日比を累積加算して色分け＆凡例付きグラフを生成"""
     if not records:
         return None
 
@@ -132,13 +138,13 @@ def create_weight_graph(records):
         for idx, uid in enumerate(ordered_users)
     }
 
-    # ユーザー×日付ごとに最新（最後の投稿）を採用
+    # ユーザー×日付ごとに最新（最後の投稿）の前日比を採用
     per_user_day = {}
     all_days = set()
-    for dt_jst, w, uid, _ in records:
+    for dt_jst, delta, uid, _ in records:
         day = dt_jst.replace(hour=0, minute=0, second=0, microsecond=0)
         all_days.add(day)
-        per_user_day[(uid, day)] = w
+        per_user_day[(uid, day)] = delta
 
     sorted_days = sorted(all_days)
     date_labels = [d.strftime("%m/%d") for d in sorted_days]
@@ -151,26 +157,26 @@ def create_weight_graph(records):
     # 基準線 0.0
     ax.axhline(0.0, color="#8D99AE", linestyle="--", linewidth=1.4, alpha=0.85, zorder=1)
 
-    all_deltas = [0.0]
+    all_totals = [0.0]
 
     for uid in ordered_users:
-        user_day_weights = [
+        user_day_deltas = [
             (d, per_user_day[(uid, d)])
             for d in sorted_days
             if (uid, d) in per_user_day
         ]
-        if not user_day_weights:
+        if not user_day_deltas:
             continue
 
-        base_weight = user_day_weights[0][1]
         xs = []
         ys = []
-        for d, w in user_day_weights:
-            delta_from_start = w - base_weight
+        cumulative = 0.0
+        for d, delta in user_day_deltas:
+            cumulative += delta
             xs.append(day_to_x[d])
-            ys.append(delta_from_start)
+            ys.append(cumulative)
 
-        all_deltas.extend(ys)
+        all_totals.extend(ys)
         color = user_colors[uid]
         label = user_labels[uid]
 
@@ -212,7 +218,7 @@ def create_weight_graph(records):
     ax.set_ylabel("開始時からの増減 (kg)", color="#594A4E", fontproperties=font_prop)
     ax.tick_params(axis="y", colors="#594A4E")
 
-    y_min, y_max = min(all_deltas), max(all_deltas)
+    y_min, y_max = min(all_totals), max(all_totals)
     margin = max((y_max - y_min) * 0.25, 0.8)
     ax.set_ylim(y_min - margin, y_max + margin)
 
@@ -252,7 +258,7 @@ async def post_graph_for_guild(guild: discord.Guild, mark_unchecked: bool = True
     if not weight_ch or not graph_ch:
         return False
 
-    records = await collect_weights_from_history(weight_ch, mark_unchecked=mark_unchecked)
+    records = await collect_deltas_from_history(weight_ch, mark_unchecked=mark_unchecked)
     if not records:
         return False
 
@@ -275,7 +281,7 @@ async def on_ready():
         for guild in bot.guilds:
             weight_ch = discord.utils.get(guild.text_channels, name=WEIGHT_CHANNEL_NAME)
             if weight_ch:
-                await collect_weights_from_history(weight_ch, mark_unchecked=True)
+                await collect_deltas_from_history(weight_ch, mark_unchecked=True)
 
     if not daily_graph_check.is_running():
         daily_graph_check.start()
@@ -314,8 +320,8 @@ async def on_message(message: discord.Message):
         return
 
     if message.guild and message.channel.name == WEIGHT_CHANNEL_NAME:
-        w = parse_weight(message.content)
-        if w is not None:
+        delta = parse_delta(message.content)
+        if delta is not None:
             await ensure_check(message)
 
     await bot.process_commands(message)
