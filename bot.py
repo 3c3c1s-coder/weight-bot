@@ -101,7 +101,7 @@ async def collect_deltas_from_history(channel: discord.TextChannel, mark_uncheck
     recent_messages.reverse()
 
     for msg in recent_messages:
-        if msg.author.bot:
+        if bot.user and msg.author.id == bot.user.id:
             continue
         delta = parse_delta(msg.content)
         if delta is not None:
@@ -286,7 +286,6 @@ async def on_ready():
     global startup_sync_done
     print(f"ログイン完了！: {bot.user}")
 
-    # 再起動時はグラフ投稿せず、未チェックの体重投稿への ✅ 同期のみ行う
     if not startup_sync_done:
         startup_sync_done = True
         for guild in bot.guilds:
@@ -303,7 +302,6 @@ async def daily_graph_check():
     global last_daily_graph_date
     now_jst = datetime.datetime.now(JST)
 
-    # 毎朝 5:00〜5:09 の時間帯のみ自動投稿対象
     if not (now_jst.hour == 5 and now_jst.minute < 10):
         return
 
@@ -333,7 +331,7 @@ async def before_daily_graph_check():
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
+    if bot.user and message.author.id == bot.user.id:
         return
 
     if message.guild and message.channel.name == WEIGHT_CHANNEL_NAME:
